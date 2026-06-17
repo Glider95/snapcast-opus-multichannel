@@ -26,8 +26,10 @@
 // 3rd party headers
 #ifdef MACOS
 #include <opus.h>
+#include <opus_multistream.h>
 #else
 #include <opus/opus.h>
+#include <opus/opus_multistream.h>
 #endif
 
 
@@ -52,6 +54,10 @@ private:
     void encode(const SampleFormat& format, const char* data, size_t size);
     void initEncoder() override;
     ::OpusEncoder* enc_;
+    ::OpusMSEncoder* ms_enc_;
+    int ms_streams_;
+    int ms_coupled_streams_;
+    std::vector<unsigned char> ms_mapping_;
     std::vector<unsigned char> encoded_;
     std::unique_ptr<msg::PcmChunk> remainder_;
     size_t remainder_max_size_;

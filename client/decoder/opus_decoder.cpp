@@ -23,6 +23,7 @@
 // local headers
 #include "common/aixlog.hpp"
 #include "common/snap_exception.hpp"
+#include "common/str_compat.hpp"
 
 
 namespace decoder
@@ -38,7 +39,7 @@ static constexpr int const_max_frame_size = 2880;
 
 static constexpr auto LOG_TAG = "OpusDecoder";
 
-OpusDecoder::OpusDecoder() : Decoder(), dec_(nullptr)
+OpusDecoder::OpusDecoder() : Decoder(), dec_(nullptr), ms_dec_(nullptr)
 {
     pcm_.resize(120);
 }
@@ -48,23 +49,45 @@ OpusDecoder::~OpusDecoder()
 {
     if (dec_ != nullptr)
         opus_decoder_destroy(dec_);
+    if (ms_dec_ != nullptr)
+        opus_multistream_decoder_destroy(ms_dec_);
 }
 
 
 bool OpusDecoder::decode(msg::PcmChunk* chunk)
 {
     int decoded_frames = 0;
+    int frames_out = static_cast<int>(pcm_.size()) / sample_format_.channels();
 
-    while ((decoded_frames = opus_decode(dec_, reinterpret_cast<unsigned char*>(chunk->payload), chunk->payloadSize, pcm_.data(),
-                                         static_cast<int>(pcm_.size()) / sample_format_.channels(), 0)) == OPUS_BUFFER_TOO_SMALL)
+    if (ms_dec_ != nullptr)
     {
-        if (pcm_.size() < const_max_frame_size * sample_format_.channels())
+        while ((decoded_frames = opus_multistream_decode(ms_dec_, reinterpret_cast<unsigned char*>(chunk->payload), chunk->payloadSize,
+                                                         pcm_.data(), frames_out, 0)) == OPUS_BUFFER_TOO_SMALL)
         {
-            pcm_.resize(pcm_.size() * 2);
-            LOG(DEBUG, LOG_TAG) << "OPUS encoding buffer too small, resizing to " << pcm_.size() / sample_format_.channels() << " samples per channel\n";
+            if (pcm_.size() < const_max_frame_size * sample_format_.channels())
+            {
+                pcm_.resize(pcm_.size() * 2);
+                frames_out = static_cast<int>(pcm_.size()) / sample_format_.channels();
+                LOG(DEBUG, LOG_TAG) << "OPUS multistream decoding buffer too small, resizing to " << frames_out << " samples per channel\n";
+            }
+            else
+                break;
         }
-        else
-            break;
+    }
+    else
+    {
+        while ((decoded_frames = opus_decode(dec_, reinterpret_cast<unsigned char*>(chunk->payload), chunk->payloadSize, pcm_.data(),
+                                             frames_out, 0)) == OPUS_BUFFER_TOO_SMALL)
+        {
+            if (pcm_.size() < const_max_frame_size * sample_format_.channels())
+            {
+                pcm_.resize(pcm_.size() * 2);
+                frames_out = static_cast<int>(pcm_.size()) / sample_format_.channels();
+                LOG(DEBUG, LOG_TAG) << "OPUS encoding buffer too small, resizing to " << frames_out << " samples per channel\n";
+            }
+            else
+                break;
+        }
     }
 
     if (decoded_frames < 0)
@@ -90,6 +113,7 @@ bool OpusDecoder::decode(msg::PcmChunk* chunk)
 SampleFormat OpusDecoder::setHeader(msg::CodecHeader* chunk)
 {
     // decode the opus pseudo header
+    // Format: ID(4) | rate(4) | bits(2) | channels(2) | [streams(2) | coupled_streams(2) | mapping(channels)]
     if (chunk->payloadSize < 12)
         throw SnapException("OPUS header too small");
 
@@ -110,11 +134,37 @@ SampleFormat OpusDecoder::setHeader(msg::CodecHeader* chunk)
     sample_format_.setFormat(SWAP_32(rate), SWAP_16(bits), SWAP_16(channels));
     LOG(DEBUG, LOG_TAG) << "Opus sampleformat: " << sample_format_.toString() << "\n";
 
-    // create the decoder
-    int error;
-    dec_ = opus_decoder_create(sample_format_.rate(), sample_format_.channels(), &error);
-    if (error != 0)
-        throw SnapException("Failed to initialize Opus decoder: " + std::string(opus_strerror(error)));
+    if (channels <= 2)
+    {
+        // Standard Opus decoder for mono/stereo
+        int error;
+        dec_ = opus_decoder_create(sample_format_.rate(), sample_format_.channels(), &error);
+        if (error != 0)
+            throw SnapException("Failed to initialize Opus decoder: " + std::string(opus_strerror(error)));
+    }
+    else
+    {
+        // Multistream Opus decoder for >2 channels
+        if (chunk->payloadSize < 16 + channels)
+            throw SnapException("Opus multichannel header too small");
+
+        uint16_t streams;
+        memcpy(&streams, chunk->payload + 12, sizeof(streams));
+        uint16_t coupled_streams;
+        memcpy(&coupled_streams, chunk->payload + 14, sizeof(coupled_streams));
+        streams = SWAP_16(streams);
+        coupled_streams = SWAP_16(coupled_streams);
+
+        auto* mapping = reinterpret_cast<unsigned char*>(chunk->payload + 16);
+
+        int error;
+        ms_dec_ = opus_multistream_decoder_create(sample_format_.rate(), channels, streams, coupled_streams, mapping, &error);
+        if (error != 0)
+            throw SnapException("Failed to initialize multistream Opus decoder (" + cpt::to_string(channels) + "ch): " +
+                                std::string(opus_strerror(error)));
+        LOG(DEBUG, LOG_TAG) << "Opus multistream: " << channels << " channels, " << streams << " streams, " << coupled_streams
+                            << " coupled_streams\n";
+    }
 
     return sample_format_;
 }

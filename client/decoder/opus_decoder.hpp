@@ -25,8 +25,10 @@
 // 3rd party headers
 #ifdef MACOS
 #include <opus.h>
+#include <opus_multistream.h>
 #else
 #include <opus/opus.h>
+#include <opus/opus_multistream.h>
 #endif
 
 // standard headers
@@ -50,6 +52,7 @@ public:
 
 private:
     ::OpusDecoder* dec_;
+    ::OpusMSDecoder* ms_dec_;
     std::vector<opus_int16> pcm_;
     SampleFormat sample_format_;
 };

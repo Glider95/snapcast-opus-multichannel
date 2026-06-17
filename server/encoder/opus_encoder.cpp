@@ -50,7 +50,7 @@ void assign(void* pointer, T val)
 } // namespace
 
 
-OpusEncoder::OpusEncoder(std::string codecOptions) : Encoder(std::move(codecOptions)), enc_(nullptr), remainder_max_size_(0)
+OpusEncoder::OpusEncoder(std::string codecOptions) : Encoder(std::move(codecOptions)), enc_(nullptr), ms_enc_(nullptr), ms_streams_(0), ms_coupled_streams_(0), remainder_max_size_(0)
 {
     headerChunk_ = make_unique<msg::CodecHeader>("opus");
 }
@@ -60,6 +60,8 @@ OpusEncoder::~OpusEncoder()
 {
     if (enc_ != nullptr)
         opus_encoder_destroy(enc_);
+    if (ms_enc_ != nullptr)
+        opus_multistream_encoder_destroy(ms_enc_);
 }
 
 
@@ -83,13 +85,13 @@ std::string OpusEncoder::name() const
 
 void OpusEncoder::initEncoder()
 {
-    // Opus is quite restrictive in sample rate and bit depth
-    // It can handle mono signals, but we will check for stereo
-    // if ((sampleFormat_.rate() != 48000) || (sampleFormat_.bits() != 16) || (sampleFormat_.channels() != 2))
-    //     throw SnapException("Opus sampleformat must be 48000:16:2");
-    if (sampleFormat_.channels() != 2)
-        throw SnapException("Opus requires a stereo signal");
-    SampleFormat out{48000, 16, 2};
+    if (sampleFormat_.channels() == 0)
+        throw SnapException("Opus requires at least 1 channel");
+
+    if (sampleFormat_.channels() > 255)
+        throw SnapException("Opus supports up to 255 channels");
+
+    SampleFormat out{48000, 16, sampleFormat_.channels()};
     if ((sampleFormat_.rate() != 48000) || (sampleFormat_.bits() != 16))
         LOG(INFO, LOG_TAG) << "Resampling input from " << sampleFormat_.toString() << " to " << out.toString() << " as required by Opus\n";
 
@@ -148,26 +150,49 @@ void OpusEncoder::initEncoder()
             throw SnapException("Opus error parsing options: " + codecOptions_);
     }
 
-    LOG(INFO, LOG_TAG) << "Init - bitrate: " << bitrate << " bps, complexity: " << complexity << "\n";
+    LOG(INFO, LOG_TAG) << "Init - bitrate: " << bitrate << " bps, complexity: " << complexity << ", channels: " << sampleFormat_.channels() << "\n";
 
     int error;
-    enc_ = opus_encoder_create(sampleFormat_.rate(), sampleFormat_.channels(), OPUS_APPLICATION_RESTRICTED_LOWDELAY, &error);
-    if (error != 0)
+    uint16_t channels = sampleFormat_.channels();
+    uint16_t header_size = 12;
+
+    if (channels <= 2)
     {
-        throw SnapException("Failed to initialize Opus encoder: " + std::string(opus_strerror(error)));
+        enc_ = opus_encoder_create(sampleFormat_.rate(), channels, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &error);
+        if (error != 0)
+            throw SnapException("Failed to initialize Opus encoder: " + std::string(opus_strerror(error)));
+        opus_encoder_ctl(enc_, OPUS_SET_BITRATE(bitrate));
+        opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(complexity));
+    }
+    else
+    {
+        int mapping_family = (channels <= 8) ? 0 : 255;
+        ms_mapping_.resize(channels);
+        ms_enc_ = opus_multistream_surround_encoder_create(sampleFormat_.rate(), channels, mapping_family, &ms_streams_, &ms_coupled_streams_,
+                                                           ms_mapping_.data(), OPUS_APPLICATION_RESTRICTED_LOWDELAY, &error);
+        if (error != 0)
+            throw SnapException("Failed to initialize multistream Opus encoder (" + cpt::to_string(channels) + "ch, family " +
+                                cpt::to_string(mapping_family) + "): " + std::string(opus_strerror(error)));
+        opus_multistream_encoder_ctl(ms_enc_, OPUS_SET_BITRATE(bitrate));
+        opus_multistream_encoder_ctl(ms_enc_, OPUS_SET_COMPLEXITY(complexity));
+        header_size = 16 + channels;
     }
 
-    opus_encoder_ctl(enc_, OPUS_SET_BITRATE(bitrate));
-    opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(complexity));
-
-    // create some opus pseudo header to let the decoder know about the sample format
-    headerChunk_->payloadSize = 12;
+    // create opus pseudo header to let the decoder know about the sample format
+    // Format: ID(4) | rate(4) | bits(2) | channels(2) | [streams(2) | coupled_streams(2) | mapping(channels)]
+    headerChunk_->payloadSize = header_size;
     headerChunk_->payload = static_cast<char*>(realloc(headerChunk_->payload, headerChunk_->payloadSize));
     char* payload = headerChunk_->payload;
     assign(payload, SWAP_32(ID_OPUS));
     assign(payload + 4, SWAP_32(sampleFormat_.rate()));
     assign(payload + 8, SWAP_16(sampleFormat_.bits()));
-    assign(payload + 10, SWAP_16(sampleFormat_.channels()));
+    assign(payload + 10, SWAP_16(channels));
+    if (channels > 2)
+    {
+        assign(payload + 12, SWAP_16(static_cast<uint16_t>(ms_streams_)));
+        assign(payload + 14, SWAP_16(static_cast<uint16_t>(ms_coupled_streams_)));
+        memcpy(payload + 16, ms_mapping_.data(), channels);
+    }
 
     remainder_ = std::make_unique<msg::PcmChunk>(sampleFormat_, min_chunk_size);
     remainder_max_size_ = remainder_->payloadSize;
@@ -239,13 +264,16 @@ void OpusEncoder::encode(const msg::PcmChunk& chunk)
 
 void OpusEncoder::encode(const SampleFormat& format, const char* data, size_t size)
 {
-    // void* buffer;
-    // LOG(INFO, LOG_TAG) << "frames: " << chunk->readFrames(buffer, std::chrono::milliseconds(10)) << "\n";
     int samples_per_channel = size / format.frameSize();
     if (encoded_.size() < size)
         encoded_.resize(size);
 
-    opus_int32 len = opus_encode(enc_, reinterpret_cast<const opus_int16*>(data), samples_per_channel, encoded_.data(), size);
+    opus_int32 len;
+    if (ms_enc_ != nullptr)
+        len = opus_multistream_encode(ms_enc_, reinterpret_cast<const opus_int16*>(data), samples_per_channel, encoded_.data(), size);
+    else
+        len = opus_encode(enc_, reinterpret_cast<const opus_int16*>(data), samples_per_channel, encoded_.data(), size);
+
     LOG(TRACE, LOG_TAG) << "Encode " << samples_per_channel << " frames, size " << size << " bytes, encoded: " << len << " bytes" << '\n';
 
     if (len > 0)
@@ -259,8 +287,8 @@ void OpusEncoder::encode(const SampleFormat& format, const char* data, size_t si
     }
     else
     {
-        LOG(ERROR, LOG_TAG) << "Failed to encode chunk: " << opus_strerror(len) << ", samples / channel: " << samples_per_channel << ", bytes:  " << size
-                            << '\n';
+        LOG(ERROR, LOG_TAG) << "Failed to encode chunk: " << ((ms_enc_ != nullptr) ? opus_strerror(len) : opus_strerror(len))
+                            << ", samples / channel: " << samples_per_channel << ", bytes:  " << size << '\n';
     }
 }
 
