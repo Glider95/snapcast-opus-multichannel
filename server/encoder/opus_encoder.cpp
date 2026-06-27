@@ -166,10 +166,15 @@ void OpusEncoder::initEncoder()
     }
     else
     {
-        int mapping_family = (channels <= 8) ? 0 : 255;
+        int mapping_family = 255;
+        ms_mapping_.resize(channels);
+        for (int i = 0; i < channels; i++)
+            ms_mapping_[i] = i;
+        ms_streams_ = channels;
+        ms_coupled_streams_ = 0;
         ms_mapping_.resize(channels);
         ms_enc_ = opus_multistream_surround_encoder_create(sampleFormat_.rate(), channels, mapping_family, &ms_streams_, &ms_coupled_streams_,
-                                                           ms_mapping_.data(), OPUS_APPLICATION_RESTRICTED_LOWDELAY, &error);
+                                                           ms_mapping_.data(), OPUS_APPLICATION_AUDIO, &error);
         if (error != 0)
             throw SnapException("Failed to initialize multistream Opus encoder (" + cpt::to_string(channels) + "ch, family " +
                                 cpt::to_string(mapping_family) + "): " + std::string(opus_strerror(error)));
